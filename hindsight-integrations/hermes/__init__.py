@@ -501,9 +501,11 @@ RETIRE_SCHEMA = {
     "description": (
         "Retire a memory the current context proves wrong or superseded, or restore one retired by "
         "mistake. Pass a distinctive fragment of the memory text exactly as it appeared in the "
-        "recalled block. Retiring invalidates the underlying fact(s) — observations derived from "
-        "them are dropped and re-consolidated from what remains; the fact stays in the archive and "
-        "`action='restore'` brings it back."
+        "recalled block. Use it only after the operator confirmed the reversal, or when a tool plainly "
+        "disproves the fact; a fresh superseding fact belongs in hindsight_retain first. Retiring "
+        "invalidates the underlying fact(s) — observations derived from them are dropped and "
+        "re-consolidated from what remains; the fact stays in the archive and `action='restore'` brings "
+        "it back."
     ),
     "parameters": {
         "type": "object",
@@ -1948,10 +1950,18 @@ class HindsightMemoryProvider(MemoryProvider):
             "Use this to answer questions about the user and prior sessions. "
             "Do not call tools to look up information that is already present here. "
             "Each line starts with the date the fact was recorded: when two lines conflict, "
-            "the newer one is the current decision and the older may have been superseded. "
-            "When a line contradicts what the user just said or what a tool shows, the current context wins: "
-            "retire a plainly wrong fact with hindsight_retire (reason required); for a decision the user "
-            "reversed without saying so, ask first and retire it after they confirm."
+            "the newer one is the current decision and the older may have been superseded.\n"
+            "When memory contradicts what the user just said or what a tool shows, memory is NOT the source "
+            "of truth — the current context is. Then, in this order:\n"
+            "1) Work from the current context; never repeat a memory line the tools just disproved.\n"
+            "2) Write the fresh fact at once with hindsight_retain, dated and worded to supersede it: "
+            "'с <дата> … заменяет прежнее …' or 'план … не был исполнен'. That wording lets consolidation "
+            "fold the old belief into one observation instead of leaving two competing lines.\n"
+            "3) If the clash is about a decision, config value, path or version and tools cannot settle it — "
+            "ask the operator one short question (which is true now: the memory line or the new fact) and do "
+            "not retire anything before the answer.\n"
+            "4) Retire the stale line with hindsight_retire (reason required) only after the operator confirms, "
+            "or when a tool plainly disproves it; every call is logged."
         )
         return f"{header}\n\n{result}"
 
