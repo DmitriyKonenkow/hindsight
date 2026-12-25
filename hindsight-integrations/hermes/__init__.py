@@ -100,6 +100,138 @@ from .settings import (
 
 logger = logging.getLogger(__name__)
 
+# ── Журналы памяти (локальная доработка, не апстрим) ──────────────────────────
+# Инъекция памяти не сохраняется ни в state.db, ни в логах промпта, поэтому
+# измерить пользу памяти постфактум невозможно. Пишем JSONL: что recall вернул,
+# по какому запросу и когда — join с ходами делает scripts/hindsight_usage.py.
+# Путь переопределяется HINDSIGHT_INJECT_LOG; файл ротируется по размеру.
+# Пути считаются в момент вызова: get_hermes_home() подменяется в тестах.
+_INJECT_LOG_LOCK = threading.Lock()
+_INJECT_LOG_MAX_BYTES = 32 * 1024 * 1024
+
+
+def _audit_path(env_var: str, filename: str) -> Path:
+    """Путь журнала: переменная окружения или $HERMES_HOME/logs/<filename>."""
+    return Path(os.environ.get(env_var) or (Path(get_hermes_home()) / "logs" / filename))
+
+
+def _log_injection(record: dict) -> None:
+    """Append one injection record; never let audit logging break a turn."""
+    try:
+        path = _audit_path("HINDSIGHT_INJECT_LOG", "hindsight_inject.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _INJECT_LOG_LOCK:
+            if path.exists() and path.stat().st_size > _INJECT_LOG_MAX_BYTES:
+                path.replace(path.with_name(path.name + ".1"))
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001 - audit must be best-effort
+        logger.debug("injection audit log write failed", exc_info=True)
+
+
+# Журнал гашений: каждое retire/restore пишется отдельно, чтобы отмену памяти можно было
+# разобрать постфактум (что погасили, по какой причине, какие факты затронуты).
+def _log_retire(record: dict) -> None:
+    """Append one retire record; never let the audit break the tool call."""
+    try:
+        path = _audit_path("HINDSIGHT_RETIRE_LOG", "hindsight_retire.jsonl")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _INJECT_LOG_LOCK:
+            with path.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001 - audit must be best-effort
+        logger.debug("retire audit log write failed", exc_info=True)
+
+
+# ── Журналы для метрик ───────────────────────────────────────────────────────
+# recall.request/result и write.event: без них неотличимы агент-инициированный
+# поиск от авто-префетча, и не видно, что именно память отдала в контекст.
+def _append_jsonl(path: Path, record: dict) -> None:
+    """Одна строка JSON; журнал не имеет права ломать основной вызов."""
+    try:
+        p = Path(path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        with _INJECT_LOG_LOCK:
+            with p.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        logger.debug("metrics log write failed: %s", path, exc_info=True)
+
+
+def _log_recall(record: dict) -> None:
+    _append_jsonl(_audit_path("HINDSIGHT_RECALL_LOG", "hindsight_recall.jsonl"), record)
+
+
+def _log_write(record: dict) -> None:
+    _append_jsonl(_audit_path("HINDSIGHT_WRITE_LOG", "hindsight_write.jsonl"), record)
+
+
+# Артефакты экстрактора, попавшие в банк как «знание»: в сессиях найдены наблюдения
+# вида «same_as_fact: null, null]}? Wait, the input is incomplete…». Такое нельзя
+# показывать агенту ни в авто-впрыске, ни по явному recall.
+_GARBAGE_RE = re.compile(
+    r"(same_as_fact:\s*(null|\[|\{))|(the input is incomplete)|(Wait,\s+the input)"
+    r"|(Based on the given data, both)|(Assuming the NEW and EXISTING)",
+    re.IGNORECASE,
+)
+
+
+def _is_garbage(text) -> bool:
+    return bool(text) and isinstance(text, str) and _GARBAGE_RE.search(text) is not None
+
+
+def _injection_item(result, rank: int = 0) -> dict:
+    """Что память отдала — с провенансом, снятым В МОМЕНТ впрыска.
+
+    Наблюдения живут не вечно: консолидация пересобирает их, и через сутки 41 %
+    впрыснутых id уже не существует (проверено на сессии 20261116). Поэтому провенанс
+    надо писать сразу, а не восстанавливать потом по базе.
+    """
+    scores = getattr(result, "scores", None) or {}
+    meta = getattr(result, "metadata", None) or {}
+    mentioned = getattr(result, "mentioned_at", None)
+    return {
+        "rank": rank,
+        "id": getattr(result, "id", None) or getattr(result, "memory_id", None),
+        "type": getattr(result, "type", None) or getattr(result, "fact_type", None),
+        "score": getattr(result, "score", None),
+        "scores": ({k: round(float(v), 4) for k, v in scores.items() if isinstance(v, (int, float))}
+                   if isinstance(scores, dict) else {}),
+        "mentioned_at": str(mentioned or "")[:10],
+        "mentioned_at_full": str(mentioned or "")[:19],
+        "source": (meta.get("source") if isinstance(meta, dict) else "") or "",
+        "tags": list(getattr(result, "tags", None) or [])[:8],
+        "document_id": str(getattr(result, "document_id", "") or "")[:64],
+        "n_source_facts": len(getattr(result, "source_fact_ids", None) or []),
+        "text": (getattr(result, "text", "") or "")[:2000],
+    }
+
+
+# ── Auto-recall gating (локальная доработка) ───────────────────────────────────
+# Auto-recall запускается на КАЖДЫЙ ход, включая уведомления фоновых процессов,
+# отчёты крона и односложные реплики. На таких ходах у запроса нет извлекаемого
+# смысла, и реранкер всё равно отдаёт высокий скор случайным фактам (замер:
+# "06:25" -> 0.97 на правиле, где встретилось время "06:23"; "да" -> 0.50).
+# Судья за сутки: 5 из 18 вердиктов "unused" — ровно эти ходы, плюс впрыски на
+# 19-22 факта. Пропуск таких запросов убирает шум, ничего не теряя: явный
+# hindsight_recall и содержательные вопросы работают как раньше.
+# Кап на число строк: сервер отдаёт до recall_max_tokens, и на запросах вроде
+# «дай ssh ключ» это 19–22 факта, из которых судья признал использованным один.
+# p90 впрыска — 6 строк, поэтому кап 8 бьёт только по выбросам.
+_SKIP_RECALL_PREFIXES = ("[important:", "cronjob response:", "[system:", "[background")
+_SKIP_RECALL_MIN_CHARS = 12
+
+
+def _recall_worth_asking(query: str) -> bool:
+    """Whether an auto-recall on *query* can return anything useful at all."""
+    if os.environ.get("HINDSIGHT_RECALL_SKIP_SYSTEM", "1") == "0":
+        return True
+    q = (query or "").strip()
+    if len(q) < _SKIP_RECALL_MIN_CHARS:
+        return False
+    return not q.lower().startswith(_SKIP_RECALL_PREFIXES)
+
+
 _LOCAL_MODES = {"local", "local_embedded"}
 # Share of the operation timeout an extra recall bank may use, so a slow extra bank
 # always gives up before the operation that also carries the primary's result does.
@@ -751,6 +883,53 @@ REFLECT_SCHEMA = {
 }
 
 
+RETIRE_SCHEMA = {
+    "name": "hindsight_retire",
+    "description": (
+        "Retire a memory the current context proves wrong or superseded, or restore one retired by "
+        "mistake. Pass a distinctive fragment of the memory text exactly as it appeared in the "
+        "recalled block. Use it only after the operator confirmed the reversal, or when a tool plainly "
+        "disproves the fact; a fresh superseding fact belongs in hindsight_retain first. Retiring "
+        "invalidates the underlying fact(s) — observations derived from them are dropped and "
+        "re-consolidated from what remains; the fact stays in the archive and `action='restore'` brings "
+        "it back."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "text": {
+                "type": "string",
+                "description": "Distinctive fragment (10+ chars) of the memory line to retire/restore.",
+            },
+            "reason": {
+                "type": "string",
+                "description": "What in the current context contradicts it (recorded on the memory).",
+            },
+            "action": {
+                "type": "string",
+                "enum": ["retire", "restore"],
+                "description": "Default 'retire'.",
+            },
+            "ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "For action='restore': exact memory ids returned by the retire call (restores them all).",
+            },
+            "scope": {
+                "type": "string",
+                "enum": ["auto", "fact", "rebuild"],
+                "description": (
+                    "Что именно гасить. 'auto' (по умолчанию) — наблюдение: надо выбрать явно "
+                    "'rebuild' (факт валиден, сбросить производные наблюдения) или 'fact' "
+                    "(погасить исходный факт). 'rebuild'/'fact' — без вопросов."
+                ),
+            },
+        },
+        "required": ["text"],
+    },
+}
+
+
 SEARCH_PAGES_SCHEMA = {
     "name": "hindsight_search_pages",
     "description": (
@@ -1097,6 +1276,12 @@ class HindsightMemoryProvider(MemoryProvider):
         # land in the next session.
         self._prefetch_generation = 0
         self._last_recall_returned, self._last_recall_count = False, 0
+        # Audit (локальная доработка): items последнего recall и запрос, из которого
+        # собран отложенный блок префетча — для _log_injection.
+        self._last_recall_items: List[Any] = []
+        self._prefetch_items: List[Any] = []
+        self._prefetch_query = ""
+        self._last_filtered_garbage = 0
         self._apply_recall_settings({})
 
     @property
@@ -2694,20 +2879,53 @@ class HindsightMemoryProvider(MemoryProvider):
         try:
             if self._prefetch_method == "reflect":
                 logger.debug("Recall: calling reflect (bank=%s, query_len=%d)", self._bank_id, len(query))
+                self._last_recall_items = []
                 return self._reflect(query) or "", 0
             logger.debug(
                 "Recall: calling recall (bank=%s, query_len=%d, budget=%s)", self._bank_id, len(query), self._budget
             )
             results = self._recall(query)
+            before = len(results)
+            results = [r for r in results if not _is_garbage(getattr(r, "text", ""))]
+            self._last_filtered_garbage = before - len(results)
+            if self._last_filtered_garbage:
+                logger.debug("Recall: отброшено мусорных наблюдений: %d", self._last_filtered_garbage)
+            self._last_recall_items = list(results)
             logger.debug("Recall: returned %d results", len(results))
             tz = _hermes_now().tzinfo
-            return "\n".join(f"- {_format_memory(r, tz)}" for r in results if r.text), len(results)
+            limit = _parse_int_setting(os.environ.get("HINDSIGHT_RECALL_MAX_ITEMS"), 8)
+            lines = [f"- {_format_memory(r, tz)}" for r in results if getattr(r, "text", None)]
+            return "\n".join(lines[:limit]), min(len(lines), limit)
         except Exception as e:
             logger.warning("Hindsight recall failed: %s", e, exc_info=True)
             return _RECALL_FAILED_NOTE, 0
 
-    def _finish_prefetch(self, result: str, count: int) -> str:
+    def _finish_prefetch(
+        self,
+        result: str,
+        count: int,
+        items: Optional[List[Any]] = None,
+        recall_query: str = "",
+        session_id: str = "",
+    ) -> str:
         """Record indicator state (cleared on empty turns, never a stale count); format the block."""
+        _log_injection(
+            {
+                "ts": time.time(),
+                "origin": "autoprefetch",
+                "session_id": session_id or getattr(self, "_session_id", "") or "",
+                "query": (recall_query or "")[:4000],
+                "injected": bool(result) and result != _RECALL_FAILED_NOTE,
+                "count": count if result else 0,
+                "n_injected": (count if result else 0),
+                "filtered_garbage": int(getattr(self, "_last_filtered_garbage", 0) or 0),
+                "chars": len(result),
+                "mode": "sync" if self._recall_sync else "async",
+                "method": self._prefetch_method,
+                "items": [_injection_item(r, i) for i, r in enumerate(items or [], 1)][:40],
+                "text": "" if items else result[:4000],
+            }
+        )
         if result == _RECALL_FAILED_NOTE:
             self._last_recall_returned, self._last_recall_count = False, 0
             return result
@@ -2732,11 +2950,38 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def prefetch(self, query: str, *, session_id: str = "") -> str:
         thoughts = self._session_thoughts()
+        # Гейт (локальная доработка): на коротких/системных ходах у запроса нет смысла,
+        # а реранкер всё равно отдаёт случайные факты с высоким скором.
+        if not _recall_worth_asking(query):
+            self._last_recall_returned, self._last_recall_count = False, 0
+            _log_injection(
+                {
+                    "ts": time.time(),
+                    "origin": "autoprefetch",
+                    "session_id": session_id or getattr(self, "_session_id", "") or "",
+                    "query": (query or "")[:4000],
+                    "injected": False,
+                    "count": 0,
+                    "n_injected": 0,
+                    "filtered_garbage": 0,
+                    "chars": 0,
+                    "mode": "sync" if self._recall_sync else "async",
+                    "method": self._prefetch_method,
+                    "items": [],
+                    "text": "",
+                    "skipped": "gate",
+                }
+            )
+            return thoughts
         # Opt-in: recall synchronously against the *current* message so the
         # injected memories match this turn's query, not the previous turn's.
         # See NousResearch/hermes-agent#5820.
         if self._recall_sync:
-            block = self._finish_prefetch(*(("", 0) if self._recall_disabled() else self._do_recall(query)))
+            if self._recall_disabled():
+                block = self._finish_prefetch("", 0, [], query, session_id)
+            else:
+                text, count = self._do_recall(query)
+                block = self._finish_prefetch(text, count, list(self._last_recall_items), query, session_id)
             return "\n\n".join(b for b in (thoughts, block) if b)
         # The first turn of a session has no previous turn to have warmed a result, so it would
         # inject nothing — and a new device's first question ("my doctor wants me on amoxicillin")
@@ -2750,8 +2995,12 @@ class HindsightMemoryProvider(MemoryProvider):
         self._join_prefetch(_PREFETCH_JOIN_SECONDS, log=True)
         with self._prefetch_lock:
             result, count = self._prefetch_result, self._prefetch_count
+            items = list(self._prefetch_items)
+            recall_query = self._prefetch_query
             self._prefetch_result, self._prefetch_count = "", 0
-        return "\n\n".join(b for b in (thoughts, self._finish_prefetch(result, count)) if b)
+            self._prefetch_items, self._prefetch_query = [], ""
+        block = self._finish_prefetch(result, count, items, recall_query or query, session_id)
+        return "\n\n".join(b for b in (thoughts, block) if b)
 
     # -- live session --------------------------------------------------------------
 
@@ -2887,7 +3136,7 @@ class HindsightMemoryProvider(MemoryProvider):
 
     def queue_prefetch(self, query: str, *, session_id: str = "") -> None:
         # Sync mode recalls live each turn — nothing to prime in the background.
-        if self._recall_sync or self._recall_disabled():
+        if self._recall_sync or self._recall_disabled() or not _recall_worth_asking(query):
             return
         # A late call for a session we already left must not prime (or bump the generation of) this one (#5628).
         if session_id and session_id != self._session_id:
@@ -2904,10 +3153,12 @@ class HindsightMemoryProvider(MemoryProvider):
             if self._prefetch_waits_for_retain:
                 self._wait_for_retains_drained(self._prefetch_retain_drain_timeout)
             text, count = self._do_recall(query)
+            items = list(self._last_recall_items)
             if text:
                 with self._prefetch_lock:
                     if generation == self._prefetch_generation:
                         self._prefetch_result, self._prefetch_count = text, count
+                        self._prefetch_items, self._prefetch_query = items, query
 
         self._prefetch_thread = spawn_context_thread(_run, name="hindsight-prefetch")
         self._prefetch_thread.start()
@@ -3284,6 +3535,8 @@ class HindsightMemoryProvider(MemoryProvider):
         schemas = (
             [RECALL_SCHEMA, REFLECT_SCHEMA] if self._writes_disabled else [RETAIN_SCHEMA, RECALL_SCHEMA, REFLECT_SCHEMA]
         )
+        if not self._writes_disabled:
+            schemas.append(RETIRE_SCHEMA)  # локальная доработка
         if self._page_tools:
             schemas += [SEARCH_PAGES_SCHEMA, READ_PAGE_SCHEMA, LIST_PAGES_SCHEMA]
         if self._page_create_tool and not self._writes_disabled:
@@ -3318,6 +3571,17 @@ class HindsightMemoryProvider(MemoryProvider):
                 self._track_retain_ops(resp, bank_id)
 
         self._write_to_banks(list(self._write_bank_ids), _write)
+        # write.event: что именно агент записал в память (тип, объём, банки).
+        _log_write({
+            "ts": time.time(),
+            "op": "create",
+            "origin": "agent",
+            "session_id": getattr(self, "_session_id", "") or "",
+            "banks": list(self._write_bank_ids),
+            "content_chars": len(content),
+            "has_context": bool(context),
+            "tags": list(args.get("tags") or []),
+        })
         logger.debug("Tool hindsight_retain: success")
         # An async retain is only accepted here; the memory is searchable once the server processes it.
         return "Memory queued for storage." if self._retain_async else "Memory stored successfully."
@@ -3326,7 +3590,22 @@ class HindsightMemoryProvider(MemoryProvider):
         query = args["query"]
         logger.debug("Tool hindsight_recall: bank=%s, query_len=%d, budget=%s", self._bank_id, len(query), self._budget)
         results = self._recall(query, timeout=self._tool_timeout())
-        logger.debug("Tool hindsight_recall: %d results", len(results))
+        before = len(results)
+        results = [r for r in results if not _is_garbage(getattr(r, "text", ""))]
+        filtered = before - len(results)
+        logger.debug("Tool hindsight_recall: %d results (отброшено мусора: %d)", len(results), filtered)
+        # recall.result: агент-инициированный поиск отдельно от авто-префетча.
+        _log_recall({
+            "ts": time.time(),
+            "origin": "agent_tool_call",
+            "session_id": getattr(self, "_session_id", "") or "",
+            "bank": self._bank_id,
+            "query": query[:4000],
+            "n_results": len(results),
+            "n_injected": len(results),
+            "filtered_garbage": filtered,
+            "items": [_injection_item(r, i) for i, r in enumerate(results, 1)][:40],
+        })
         tz = _hermes_now().tzinfo
         return (
             "\n".join(f"{i}. {_format_memory(r, tz)}" for i, r in enumerate(results, 1))
@@ -3411,11 +3690,176 @@ class HindsightMemoryProvider(MemoryProvider):
         )
         return f"Created page {name} ({resp.page_id}). Hindsight builds it in the background and keeps it up to date."
 
+    # -- retire (локальная доработка) ---------------------------------------------
+    # Наблюдения курировать нельзя (`PATCH` -> 400 «only world/experience facts can be
+    # curated»), поэтому гасим ИСХОДНЫЕ факты наблюдения (у них есть source_memory_ids),
+    # а `clear_memory_observations` сбрасывает производные наблюдения и запускает
+    # пересборку. Проверено на чистом банке: старое знание исчезает, новое остаётся.
+    def _tool_retire(self, args: dict) -> str:
+        if self._writes_disabled:
+            return "hindsight_retire is disabled for kanban workers; set retain_kanban to allow it."
+        import difflib
+
+        text = (args.get("text") or "").strip()
+        action = (args.get("action") or "retire").strip().lower()
+        reason = (args.get("reason") or "").strip()
+        if action not in ("retire", "restore"):
+            return "action должен быть 'retire' или 'restore'."
+        if len(text) < 10:
+            return "Дай фрагмент памяти подлиннее (10+ символов), иначе можно задеть чужой факт."
+        if action == "retire" and not reason:
+            return "Нужен reason: чем текущий контекст противоречит этому факту."
+
+        from hindsight_client_api.models.update_memory_request import UpdateMemoryRequest
+
+        bank = self._bank_id
+        # Ищем в текущем состоянии, переводим в целевое: retire — valid -> invalidated,
+        # restore — invalidated -> valid.
+        target_state = "valid" if action == "restore" else "invalidated"
+        current_state = "invalidated" if action == "restore" else "valid"
+
+        explicit_ids = [i for i in (args.get("ids") or []) if isinstance(i, str) and i.strip()]
+        if explicit_ids:
+            items = []
+        else:
+            resp = self._run_hindsight_operation(
+                lambda c: c.alist_memories(bank_id=bank, search_query=text[:200], limit=20, state=current_state),
+                timeout=self._tool_timeout(),
+            )
+            items = list(getattr(resp, "items", None) or [])
+            if not items:
+                return f"Не нашёл память по фрагменту в состоянии {current_state}: {text[:120]!r}"
+
+        def _score(item) -> float:
+            body = (getattr(item, "text", "") or "")
+            return difflib.SequenceMatcher(None, text.lower(), body.lower()).ratio()
+
+        if explicit_ids:
+            best, kind, targets = None, "ids", [(i, "fact") for i in explicit_ids]
+        else:
+            best = max(items, key=_score)
+            if text.lower() not in (getattr(best, "text", "") or "").lower() and _score(best) < 0.45:
+                cands = "\n".join(f"- {(getattr(i, 'text', '') or '')[:110]}" for i in items[:5])
+                return f"Фрагмент не совпал уверенно. Кандидаты:\n{cands}"
+            kind = getattr(best, "fact_type", None) or getattr(best, "type", None)
+            sources = list(getattr(best, "source_memory_ids", None) or [])
+            targets = [(best.id, kind)] if kind in ("world", "experience") else [(sid, "world") for sid in sources]
+            if not targets:
+                return f"У наблюдения {best.id} нет исходных фактов — гасить нечего, правь текст вручную."
+
+        # Снимок улики ДО гашения: наблюдение может исчезнуть при пересборке, и тогда
+        # проверить, что именно было в памяти, будет нечем. Пишем его в retire-лог.
+        evidence_snapshot = None
+        if not explicit_ids and best is not None:
+            evidence_snapshot = {
+                "observation_id": str(getattr(best, "id", "")),
+                "observation_text": (getattr(best, "text", "") or "")[:600],
+                "mentioned_at": str(getattr(best, "mentioned_at", "") or "")[:19],
+                "source_memory_ids": [str(x) for x in (getattr(best, "source_memory_ids", None) or [])],
+                "target_type": kind,
+            }
+
+        scope = (args.get("scope") or os.environ.get("HINDSIGHT_RETIRE_DEFAULT") or "auto").strip().lower()
+        # Наблюдение нельзя погасить напрямую (серверного API нет), поэтому молчаливый
+        # выбор «погасить исходный факт» — это footgun: он уничтожает провенанс.
+        # Требуем явного решения, когда цель — наблюдение.
+        if scope == "auto" and not explicit_ids and best is not None and kind not in ("world", "experience"):
+            return (
+                "Цель — наблюдение, а не факт. Выбери явно:\n"
+                "  scope='rebuild' — факт остаётся валидным, сбрасываются только производные "
+                "наблюдения (правильно, когда факт верен, а наблюдение его переврало);\n"
+                "  scope='fact'    — погасить исходный факт (правильно, когда сам факт устарел; "
+                "провенанс сохранится в retire-логе, но запись уйдёт).\n"
+                f"Наблюдение: {getattr(best, 'id', '')} — {(getattr(best, 'text', '') or '')[:120]!r}"
+            )
+        if scope == "rebuild" and not explicit_ids and kind not in ("world", "experience"):
+            rebuilt: list[str] = []
+            failed: list[str] = []
+            for sid in [str(x) for x in (getattr(best, "source_memory_ids", None) or [])]:
+                try:
+                    self._run_hindsight_operation(
+                        lambda c, sid=sid: c.memory.clear_memory_observations(bank_id=bank, memory_id=sid),
+                        timeout=self._tool_timeout(),
+                    )
+                    rebuilt.append(sid)
+                except Exception as exc:  # noqa: BLE001
+                    failed.append(f"{sid}: {type(exc).__name__}: {exc}")
+            _log_retire({"ts": time.time(), "action": "rebuild", "bank": bank,
+                         "fragment": text[:400], "reason": reason[:400],
+                         "rebuilt_sources": rebuilt, "failed": failed,
+                         "evidence_snapshot": evidence_snapshot,
+                         "session_id": getattr(self, "_session_id", "") or ""})
+            _log_write({"ts": time.time(), "op": "rebuild", "origin": "agent",
+                        "session_id": getattr(self, "_session_id", "") or "",
+                        "banks": [bank], "fact_ids": rebuilt, "n_facts": len(rebuilt),
+                        "reason": reason[:200]})
+            verb = "наблюдения сброшены" if rebuilt else "нечего сбрасывать"
+            return (f"{verb}: {len(rebuilt)} исходных факт(ов) остались валидными, "
+                    f"производные наблюдения пересоберутся." + (f" Ошибки: {'; '.join(failed[:3])}" if failed else ""))
+
+        done, failed = [], []
+        for mid, _ in targets:
+            try:
+                self._run_hindsight_operation(
+                    lambda c, mid=mid: c.memory.update_memory(
+                        bank_id=bank,
+                        memory_id=mid,
+                        update_memory_request=UpdateMemoryRequest(state=target_state, reason=reason or None),
+                    ),
+                    timeout=self._tool_timeout(),
+                )
+                self._run_hindsight_operation(
+                    lambda c, mid=mid: c.memory.clear_memory_observations(bank_id=bank, memory_id=mid),
+                    timeout=self._tool_timeout(),
+                )
+                done.append(mid)
+            except Exception as exc:  # noqa: BLE001 - one bad id must not sink the rest
+                failed.append(f"{mid}: {type(exc).__name__}: {exc}")
+
+        _log_retire(
+            {
+                "ts": time.time(),
+                "action": action,
+                "bank": bank,
+                "fragment": text[:400],
+                "reason": reason[:400],
+                "matched_id": getattr(best, "id", None),
+                "matched_type": kind,
+                "matched_text": (getattr(best, "text", "") or "")[:400],
+                "fact_ids": done,
+                "failed": failed,
+                "target_type": kind,
+                "provenance_loss": bool(kind not in ("world", "experience") and done),
+                "evidence_snapshot": evidence_snapshot,
+                "session_id": getattr(self, "_session_id", "") or "",
+            }
+        )
+        _log_write({
+            "ts": time.time(),
+            "op": action,
+            "origin": "agent",
+            "session_id": getattr(self, "_session_id", "") or "",
+            "banks": [bank],
+            "fact_ids": done,
+            "n_facts": len(done),
+            "reason": reason[:200],
+        })
+        verb = "погашено" if action == "retire" else "восстановлено"
+        head = f"{verb}: {len(done)} факт(ов), тип памяти {kind}."
+        tail = " Наблюдения сброшены, пересборка запущена." if action == "retire" else " Наблюдения пересоберутся."
+        if failed:
+            tail += f" Ошибки: {'; '.join(failed[:3])}"
+        matched = (getattr(best, "text", "") or "")[:200] if best is not None else text[:200]
+        # id'ы возвращаем, чтобы ошибочное гашение можно было откатить: action='restore', ids=[...]
+        ids = ", ".join(done)
+        return head + tail + f"\nФрагмент: {matched}" + (f"\nids для отката: {ids}" if done else "")
+
     # tool name -> (required args, handler, user-facing failure prefix)
     _TOOL_HANDLERS = {
         "hindsight_retain": (("content",), _tool_retain, "Failed to store memory"),
         "hindsight_recall": (("query",), _tool_recall, "Failed to search memory"),
         "hindsight_reflect": (("query",), _tool_reflect, "Failed to reflect"),
+        "hindsight_retire": (("text",), _tool_retire, "Failed to retire memory"),
         "hindsight_search_pages": (("query",), _tool_search_pages, "Failed to search pages"),
         "hindsight_read_page": (("page_id",), _tool_read_page, "Failed to read page"),
         "hindsight_list_pages": ((), _tool_list_pages, "Failed to list pages"),
@@ -3483,6 +3927,7 @@ class HindsightMemoryProvider(MemoryProvider):
         with self._prefetch_lock:
             self._prefetch_generation += 1  # a worker still running past the join must not land here
             self._prefetch_result = ""
+            self._prefetch_items, self._prefetch_query = [], ""
         self._prefetch_queued = False  # the new session's first turn queues its own recall
 
         # 3. Rotate to the new session.

@@ -435,6 +435,7 @@ def test_context_mode_hides_tools_tools_mode_skips_recall(provider):
         "hindsight_retain",
         "hindsight_recall",
         "hindsight_reflect",
+        "hindsight_retire",  # локальная доработка
         "hindsight_search_pages",
         "hindsight_read_page",
         "hindsight_list_pages",

@@ -206,6 +206,14 @@ class FakeClient:
         pass
 
 
+@pytest.fixture(autouse=True)
+def _local_recall_gate_off(hermes_env, monkeypatch):
+    """Локальная доработка: гейт авто-recall (≤12 символов) выключается для апстрим-тестов —
+    они зовут prefetch() с короткими фиктивными запросами («q», «next turn»). Сам гейт
+    проверяет tests/test_local_patches.py."""
+    monkeypatch.setenv("HINDSIGHT_RECALL_SKIP_SYSTEM", "0")
+
+
 @pytest.fixture
 def provider(hermes_env, monkeypatch):
     """An initialized cloud-mode provider wired to a FakeClient."""
