@@ -232,6 +232,21 @@ def _recall_worth_asking(query: str) -> bool:
     return not q.lower().startswith(_SKIP_RECALL_PREFIXES)
 
 
+def _retire_search_queries(text: str) -> list[str]:
+    """Запросы для поиска факта в hindsight_retire: длинный токен → весь фрагмент.
+
+    Сервер (`memories/list?q=`) ищет подстрокой; модель цитирует строку по памяти,
+    поэтому «—» вместо «-» или лишний пробел дают ноль хитов на полном фрагменте."""
+    words = sorted(
+        {w for w in re.findall(r"[^\s,.;:!?()\[\]{}«»\"'—–]+", text or "") if len(w) >= 5},
+        key=len,
+        reverse=True,
+    )
+    queries = [w for w in words[:2] if w.lower() != (text or "").strip().lower()]
+    queries.append((text or "").strip()[:200])
+    return [q for q in queries if q]
+
+
 _LOCAL_MODES = {"local", "local_embedded"}
 # Share of the operation timeout an extra recall bank may use, so a slow extra bank
 # always gives up before the operation that also carries the primary's result does.
@@ -3722,11 +3737,23 @@ class HindsightMemoryProvider(MemoryProvider):
         if explicit_ids:
             items = []
         else:
-            resp = self._run_hindsight_operation(
-                lambda c: c.alist_memories(bank_id=bank, search_query=text[:200], limit=20, state=current_state),
-                timeout=self._tool_timeout(),
-            )
-            items = list(getattr(resp, "items", None) or [])
+            # Поиск по фрагменту: сервер ищет подстрокой, а модель цитирует строку по памяти
+            # (пунктуация/тире расходятся). Сначала пробуем самый длинный токен фрагмента,
+            # потом весь фрагмент; набираем кандидатов, пока кто-то не найдётся.
+            items = []
+            seen_ids: set[str] = set()
+            for q in _retire_search_queries(text):
+                resp = self._run_hindsight_operation(
+                    lambda c, q=q: c.alist_memories(bank_id=bank, search_query=q, limit=20, state=current_state),
+                    timeout=self._tool_timeout(),
+                )
+                for it in getattr(resp, "items", None) or []:
+                    key = getattr(it, "id", None)
+                    if key not in seen_ids:
+                        seen_ids.add(key)
+                        items.append(it)
+                if items:
+                    break
             if not items:
                 return f"Не нашёл память по фрагменту в состоянии {current_state}: {text[:120]!r}"
 
@@ -3845,7 +3872,7 @@ class HindsightMemoryProvider(MemoryProvider):
             "reason": reason[:200],
         })
         verb = "погашено" if action == "retire" else "восстановлено"
-        head = f"{verb}: {len(done)} факт(ов), тип памяти {kind}."
+        head = f"{verb}: {len(done)} факт(ов)" + (", тип памяти ids." if kind == "ids" else f", тип памяти {kind}.")
         tail = " Наблюдения сброшены, пересборка запущена." if action == "retire" else " Наблюдения пересоберутся."
         if failed:
             tail += f" Ошибки: {'; '.join(failed[:3])}"

@@ -126,6 +126,12 @@ def test_retire_requires_long_fragment_and_reason(provider):
     instance.shutdown()
 
 
+def test_retire_search_queries_try_longest_token_first():
+    qs = plugin._retire_search_queries("SMOKE-Q-20261225 — тестовый факт проверки гашения")
+    assert qs[0] == "SMOKE-Q-20261225" and qs[-1].startswith("SMOKE-Q-20261225")
+    assert len(qs) >= 2
+
+
 def test_retire_is_disabled_for_kanban_workers(provider):
     worker, _ = provider({}, agent_context="kanban")
     assert "hindsight_retire" not in {s["name"] for s in worker.get_tool_schemas()}
